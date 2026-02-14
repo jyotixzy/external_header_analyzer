@@ -1,0 +1,699 @@
+FROM
+FUNCTION analyze_From_field(fromHeader, envelopeFrom, authenticatedSender, myCompanyDomains)
+
+    // Safely extract raw From address and display name
+    rawFrom = extract_from_address(fromHeader)
+    displayName = extract_display_name(fromHeader)
+
+    // RETURN EMPTY / 'null' checks
+    IF fromHeader is NULL OR fromHeader is empty OR rawFrom is NULL:
+        RETURN risk_level: "high", reason: "null_or_empty_from", isSuspicious: true
+
+    // EXTERNAL LEGITIMATE SENDER
+    IF domain_of(rawFrom) NOT IN myCompanyDomains:
+        // Check: is this known legit domain? (e.g., bank, partner, cloud service)
+        IF domain_of(rawFrom) in trusted_domains_list:
+            RETURN risk_level: "low", reason: "external_legit_domain", isSuspicious: false
+        ELSE:
+            RETURN risk_level: "medium", reason: "external_unknown_domain", isSuspicious: true
+
+    // INTERNAL ADDRESS DETECTED
+    IF domain_of(rawFrom) in myCompanyDomains:
+        // Valid internal domain (matches company domains)
+        RETURN risk_level: "low", reason: "valid_internal_domain", isSuspicious: false
+
+    // SPOOFED / FAKE INTERNAL
+    // Case 1: envelope/SPF says from external but From shows internal domain
+    IF envelopeFrom != rawFrom AND domain_of(envelopeFrom) NOT IN myCompanyDomains:
+        // e.g., envelope is external, but From: admin@yourcompany.com
+        RETURN risk_level: "high", reason: "spoofed_internal_domain", isSuspicious: true
+
+    // Case 2: SPF/DKIM/DMARC checks (if available)
+    IF spf_result == "fail" OR dkim_result == "fail" OR dmarc_result == "fail":
+        RETURN risk_level: "high", reason: "spoofed_internal_domain_failed_auth", isSuspicious: true
+
+    // DISPLAY NAME MISMATCH
+    cleanDomain = extract_domain(rawFrom)   // e.g., "random@external.ru"
+    IF displayName is not null AND cleanDomain is not null:
+        // Phishing trick: displayName = "CEO" but domain is not corporate
+        IF displayName in ["CEO", "HR", "Admin", "IT Support", "Bank", "Support"] and cleanDomain NOT IN myCompanyDomains:
+            RETURN risk_level: "high", reason: "suspicious_display_name_mismatch", isSuspicious: true
+
+    // DEFAULT SAFE / NOT CLEAR DANGER
+    RETURN risk_level: "low", reason: "no_clear_spoofing", isSuspicious: false
+
+END FUNCTION
+
+
+// Helper functions (conceptual)
+FUNCTION extract_domain(email):
+    IF email contains "@":
+        RETURN text after last "@" in email
+    ELSE:
+        RETURN ""
+
+FUNCTION extract_from_address(headerLine):
+    // Extract the email between <...> or first valid email pattern
+    IF headerLine contains "<...>":
+        return email inside <>
+    ELSE:
+        IF headerLine matches email regex:
+            return first matched email
+        ELSE:
+            return NULL
+
+FUNCTION extract_display_name(headerLine):
+    // E.g., "CEO <admin@yourcompany.com>" → "CEO"
+    IF headerLine matches phrase before "<...>":
+        return phrase before "<"
+    ELSE IF headerLine has no angle brackets and matches "Display <email>":
+        return text part before the email
+    ELSE:
+        return NULL
+
+ ---------------------------------------------------------------------------------------------                 
+ TO/CC/BCC
+ 
+ Overall What is it doing : 
+ Detect : Mass Spam ,BCC Attacks,Phishing Campaign,abnormal receipt pattern,bulk external blast
+ Input internal domain list,full email header
+ Output : risk_score ,category (LOW/MEDIUM/HIGH,CRITICAL),isSuspicious,total_recipients,internal_ratio,risk_factors
+ 
+ 
+ To_list → direct recipients
+CC_list → carbon copy recipients
+BCC_list → hidden recipients
+
+ all_recipients → sabko ek list me merge
+
+ risk_score → total danger points
+risk_factors → danger reasons
+
+Decison Logic : total_recipients = length(all_recipients)
+total_receipt == 0
+risk =10
+
+ total_receipt>50
+ risk == +4
+ 
+  total_receipt>10
+ risk == +2 
+ 
+ 
+ >=8 → CRITICAL
+>=5 → HIGH
+>=3 → MEDIUM
+else LOW
+
+ 
+ 
+ {
+risk_score
+category
+isSuspicious
+total_recipients
+internal_ratio
+risk_factors
+to_count
+cc_count
+bcc_count
+}
+
+
+FUNCTION AnalyzeRecipientFields(email_headers, internalDomainsList):
+
+    // Extract recipient fields (same style as FROM header parsing)
+    To_list = parse_header(email_headers, "To")
+    CC_list = parse_header(email_headers, "CC")
+    BCC_list = parse_header(email_headers, "BCC")
+
+    // Merding all receipts
+    all_recipients = flatten([To_list, CC_list, BCC_list])
+
+    // Initialize risk score and reasons (0-10, same pattern as FROM)
+    risk_score = 0
+    risk_factors = []
+
+    // 1. COUNT ANALYSIS – bulk / invalid volumes (like FROM flow)
+    total_recipients = length(all_recipients)
+    IF total_recipients == 0:
+        RETURN {risk: 10, category: "INVALID_NO_RECIPIENTS", isSuspicious: true}
+
+    IF total_recipients > 50:
+        risk_score += 4
+        risk_factors.append("MASS_BULK")
+    ELSE IF total_recipients > 10:
+        risk_score += 2
+        risk_factors.append("HIGH_VOLUME")
+
+    // 2. FIELD USAGE PATTERNS – stealth or abnormal patterns
+    to_empty = length(To_list) == 0
+    cc_empty = length(CC_list) == 0
+    bcc_empty = length(BCC_list) == 0
+
+    IF to_empty AND cc_empty AND NOT bcc_empty:
+        risk_score += 3
+        risk_factors.append("BCC_ONLY_STEALTH")
+    ELSE IF to_empty AND NOT cc_empty:
+        risk_score += 1
+        risk_factors.append("TO_EMPTY_CC_ONLY")
+
+    // 3. INTERNAL vs EXTERNAL ANALYSIS – matches FROM‑like domain logic
+    internal_domains = internalDomainsList  // ["yourcompany.com", "internal.net"]
+    internal_count = 0
+
+    FOR each recipient IN all_recipients:
+        domain = extract_domain(recipient)
+        IF domain IN internal_domains:
+            internal_count += 1
+
+    IF total_recipients > 0:
+        internal_ratio = internal_count / total_recipients
+    ELSE:
+        internal_ratio = 0
+
+    IF internal_ratio == 0:
+        risk_score += 2
+        risk_factors.append("EXTERNAL_ONLY")
+    ELSE IF internal_ratio < 0.3:
+        risk_score += 1
+        risk_factors.append("MOSTLY_EXTERNAL")
+
+    // 4. DUPLICATE DETECTION – repeated recipients like spoofing traces
+    unique_recipients = unique(all_recipients)
+    duplicate_ratio = (total_recipients - length(unique_recipients)) / total_recipients
+
+    IF duplicate_ratio > 0:
+        risk_score += 1
+        risk_factors.append("DUPLICATES_FOUND")
+
+    // 5. DOMAIN CONCENTRATION – like suspicious FROM clustering
+    domain_counts = count_by_domain(all_recipients)
+    IF domain_counts is not empty:
+        max_domain_count = max(domain_counts.values())
+        domain_concentration = max_domain_count / total_recipients
+    ELSE:
+        domain_concentration = 0
+
+    IF domain_concentration > 0.8:
+        risk_score += 2
+        risk_factors.append("DOMAIN_BLAST")
+
+    // 6. FORMAT VALIDATION – similar to FROM sanitization checks
+    invalid_formats = 0
+    FOR each recipient IN all_recipients:
+        IF NOT is_valid_email_format(recipient):
+            invalid_formats += 1
+
+    IF invalid_formats > 0:
+        risk_score += 3
+        risk_factors.append("INVALID_FORMATS")
+
+    // 7. HIGH‑RISK PATTERNS – stealth vs targeted
+    IF bcc_only_fcn(email_headers) AND total_recipients > 20:
+        risk_score += 2
+        risk_factors.append("STEALTH_BULK")
+
+    IF length(To_list) == 1 AND length(BCC_list) > 10:
+        risk_score += 2
+        risk_factors.append("TARGETED_HIDDEN_BCC")
+
+    // 8. DISPOSABLE DOMAINS – same as FROM spoof‑risk detection style
+    disposable_domains = ["guerrillamail.com", "10minutemail.com", "yopmail.com"]
+    disposable_count = count_domains(all_recipients, disposable_domains)
+
+    IF disposable_count > 0:
+        risk_score += 2
+        risk_factors.append("DISPOSABLE_DOMAINS")
+
+    // FINAL CLASSIFICATION – aligned with FROM‑style return shape
+    IF risk_score >= 8:
+        category = "CRITICAL"
+        isSuspicious = true
+    ELSE IF risk_score >= 5:
+        category = "HIGH"
+        isSuspicious = true
+    ELSE IF risk_score >= 3:
+        category = "MEDIUM"
+        isSuspicious = true
+    ELSE:
+        category = "LOW"
+        isSuspicious = false
+
+    RETURN {
+        risk_score: risk_score,
+        category: category,
+        isSuspicious: isSuspicious,
+        total_recipients: total_recipients,
+        internal_ratio: internal_ratio,
+        risk_factors: risk_factors,
+        field_summary: {
+            to_count: length(To_list),
+            cc_count: length(CC_list),
+            bcc_count: length(BCC_list)
+        }
+    }
+
+
+
+FUNCTION is_valid_email_format(email):
+    IF NOT contains(email, "@"):
+        RETURN false
+    IF length(local_part(email)) > 64:
+        RETURN false
+    IF length(domain_part(email)) > 255:
+        RETURN false
+    IF contains(email, "\\x00"):
+        RETURN false
+    RETURN true
+
+
+FUNCTION bcc_only_fcn(email_headers):
+    To_list = parse_header(email_headers, "To")
+    CC_list = parse_header(email_headers, "CC")
+    RETURN length(To_list) == 0 AND length(CC_list) == 0
+
+ -----------------------------------------------------------------------------------------------
+ SUBJECT
+ 
+ 
+ FUNCTION AnalyzeSubjectHeader(subject: string, email_headers):
+    // Initialize risk analysis
+    risk_score = 0
+    risk_factors = []
+    threats_detected = []
+    
+    // Normalize subject for analysis
+    normalized_subject = normalize_whitespace(trim(subject))
+    upper_subject = to_uppercase(normalized_subject)
+    subject_length = length(normalized_subject)
+    
+    // 1. LENGTH-BASED RISKS
+    IF subject_length == 0 THEN
+        risk_score += 3
+        risk_factors.append("EMPTY_SUBJECT")
+        threats_detected.append("HIDDEN_PAYLOAD")
+    
+    IF subject_length > 998 THEN
+        risk_score += 4
+        risk_factors.append("EXCESSIVE_LENGTH")
+        threats_detected.append("DOS_VECTOR")
+    
+    // 2. URGENCY PHRASES (Phishing Lures)
+    urgency_keywords = [
+        "URGENT", "IMMEDIATE", "ASAP", "NOW", "TODAY", "24 HOURS",
+        "ACCOUNT SUSPENDED", "LOCKED", "BLOCKED", "DISABLED",
+        "PAYMENT DUE", "EXPIRES", "TERMINATED", "CANCELLED"
+    ]
+    
+    urgency_count = count_keywords(upper_subject, urgency_keywords)
+    IF urgency_count > 0 THEN
+        risk_score += 3
+        risk_factors.append("URGENCY_" + urgency_count)
+        threats_detected.append("PHISHING_URGENCY")
+    
+    // 3. CREDENTIAL THEFT LURES
+    credential_keywords = [
+        "PASSWORD", "LOGIN", "VERIFY", "SECURITY", "AUTHENTICATION",
+        "UPDATE CREDENTIALS", "RESET PASSWORD", "2FA", "MFA"
+    ]
+    
+    credential_count = count_keywords(upper_subject, credential_keywords)
+    IF credential_count > 0 THEN
+        risk_score += 4
+        risk_factors.append("CREDENTIAL_LURE")
+        threats_detected.append("CREDENTIAL_PHISHING")
+    
+    // 4. ATTACHMENT/MALWARE BAIT
+    attachment_keywords = [
+        "INVOICE", "DOCUMENT", "ATTACHMENT", "FILE", "DOWNLOAD",
+        "RECEIPT", "STATEMENT", "PAYMENT", "ORDER CONFIRMATION"
+    ]
+    
+    attachment_count = count_keywords(upper_subject, attachment_keywords)
+    IF attachment_count > 0 THEN
+        risk_score += 2
+        risk_factors.append("ATTACHMENT_BAIT")
+        threats_detected.append("MALWARE_DELIVERY")
+    
+    // 5. FINANCIAL FRAUD INDICATORS
+    financial_keywords = [
+        "BANK", "PAYMENT", "TRANSFER", "WIRE", "REFUND",
+        "CREDIT CARD", "OVERPAYMENT", "FUNDS", "MONEY"
+    ]
+    
+    financial_count = count_keywords(upper_subject, financial_keywords)
+    IF financial_count > 0 THEN
+        risk_score += 3
+        risk_factors.append("FINANCIAL_FRAUD")
+        threats_detected.append("BEC_FRAUD")
+    
+    // 6. ENCODING ATTACKS
+    IF contains_invalid_encoding(normalized_subject) THEN
+        risk_score += 4
+        risk_factors.append("MALFORMED_ENCODING")
+        threats_detected.append("HEADER_INJECTION")
+    
+    IF count_quoted_printable(normalized_subject) > 0 THEN
+        risk_score += 2
+        risk_factors.append("QP_ENCODING")
+    
+    // 7. SPECIAL CHARACTERS & INJECTION
+    control_chars = count_control_characters(normalized_subject)
+    IF control_chars > 0 THEN
+        risk_score += 4
+        risk_factors.append("CONTROL_CHARS")
+        threats_detected.append("INJECTION_ATTEMPT")
+    
+    // Line folding attacks
+    line_folds = count_line_folds(subject)
+    IF line_folds > 3 THEN
+        risk_score += 3
+        risk_factors.append("EXCESSIVE_FOLDING")
+        threats_detected.append("HEADER_MANIPULATION")
+    
+    // 8. homoglyph & VISUAL SPOOFING
+    IF detect_homoglyphs(normalized_subject) THEN
+        risk_score += 3
+        risk_factors.append("HOMGLYPH_ATTACK")
+        threats_detected.append("VISUAL_SPOOFING")
+    
+    // 9. SPAM INDICATORS
+    spam_keywords = [
+        "FREE", "WINNER", "CONGRATULATIONS", "OFFER", "DISCOUNT",
+        "CLICK HERE", "LIMITED TIME", "GUARANTEED", "NO COST"
+    ]
+    
+    spam_score = calculate_spam_score(upper_subject, spam_keywords)
+    IF spam_score > 5 THEN
+        risk_score += 2
+        risk_factors.append("SPAM_INDICATORS")
+        threats_detected.append("SPAM")
+    
+    // 10. EXECUTABLE/CODE INDICATORS
+    code_keywords = ["SCRIPT", "EXECUTE", "RUN", "CODE", "VBSCRIPT"]
+    IF count_keywords(upper_subject, code_keywords) > 0 THEN
+        risk_score += 4
+        risk_factors.append("CODE_EXECUTION")
+        threats_detected.append("MALICIOUS_PAYLOAD")
+    
+    // 11. IMPERSONATION PATTERNS
+    IF matches_impersonation_patterns(normalized_subject) THEN
+        risk_score += 3
+        risk_factors.append("IMPERSONATION")
+        threats_detected.append("SPOOFING")
+    
+    // 12. NULL BYTE EXPLOITS
+    IF contains_null_bytes(subject) THEN
+        risk_score += 5
+        risk_factors.append("NULL_BYTE")
+        threats_detected.append("PARSER_EXPLOIT")
+    
+    // 13. OVERLY GENERIC SUBJECTS (Combined with other factors)
+    generic_patterns = ["UPDATE", "NOTIFICATION", "ALERT", "INFO"]
+    IF is_overly_generic(normalized_subject) AND risk_score > 3 THEN
+        risk_score += 1
+        risk_factors.append("GENERIC_SUBJECT")
+        
+        
+   // 14. BASE64 ENCODING ATTACKS  
+IF contains_base64_padding(subject) THEN  // = or ==
+    risk_score += 3
+    threats_detected.append("BASE64_PAYLOAD")
+
+// 15. URL ENCODING IN SUBJECT  
+IF count_percent_encoding(subject) > 5 THEN  // %20, %3A etc.
+    risk_score += 2  
+    threats_detected.append("URL_ENCODED")
+
+// 16. EMOJI OVERLOAD (Evasion)  
+IF count_emoji(subject) > 10 THEN
+    risk_score += 1
+    risk_factors.append("EMOJI_EVASION")
+
+// 17. RTL OVERRIDE (Right-to-Left)  
+IF contains_rtl_override(subject) THEN  // U+202E
+    risk_score += 4
+    threats_detected.append("VISUAL_MANIPULATION")
+
+// 18. ZERO-WIDTH CHARS (Steganography)  
+IF count_zero_width(subject) > 3 THEN
+    risk_score += 3
+    threats_detected.append("STEGANOGRAPHY")
+
+    
+    // RISK CLASSIFICATION
+    IF risk_score >= 12 THEN
+        category = "CRITICAL"
+        action = "REJECT"
+    ELSE IF risk_score >= 8 THEN
+        category = "HIGH"
+        action = "QUARANTINE"
+    ELSE IF risk_score >= 5 THEN
+        category = "MEDIUM"
+        action = "SCAN"
+    ELSE
+        category = "LOW"
+        action = "DELIVER"
+    
+    RETURN {
+        risk_score: risk_score,
+        category: category,
+        action: action,
+        subject_length: subject_length,
+        threats_detected: threats_detected,
+        risk_factors: risk_factors,
+        normalized_subject: normalized_subject,
+        keyword_matches: {
+            urgency: urgency_count,
+            credential: credential_count,
+            attachment: attachment_count,
+            financial: financial_count,
+            spam: spam_score
+        }
+    }
+
+FUNCTION count_keywords(subject: string, keywords: array): int
+    count = 0
+    FOR each keyword IN keywords:
+        count += count_occurrences(to_uppercase(subject), keyword)
+    RETURN count
+
+FUNCTION contains_invalid_encoding(subject: string): boolean
+    // Check for malformed UTF-8, double encoding, etc.
+    RETURN has_malformed_utf8(subject) OR has_double_encoding(subject)
+
+FUNCTION detect_homoglyphs(subject: string): boolean
+    // Check for visually similar unicode characters
+    suspicious_chars = ["а","е","о","р","х"]  // Cyrillic lookalikes
+    RETURN contains_any(subject, suspicious_chars)
+
+FUNCTION matches_impersonation_patterns(subject: string): boolean
+    patterns = ["CEO", "HR", "IT SUPPORT", "ADMIN", "SECURITY TEAM"]
+    RETURN matches_any(upper_subject, patterns)
+
+FUNCTION is_overly_generic(subject: string): boolean
+    generic_words = ["UPDATE", "INFO", "NOTICE", "MESSAGE"]
+    word_count = count_words(subject)
+    generic_ratio = count_keywords(subject, generic_words) / word_count
+    RETURN generic_ratio > 0.7
+
+ 
+FUNCTION contains_base64_padding(s): RETURN contains(s, "=")
+FUNCTION count_percent_encoding(s): RETURN count_matches(s, /%/i)
+FUNCTION count_emoji(s): RETURN count_unicode_ranges(s, emoji_ranges)
+FUNCTION contains_rtl_override(s): RETURN contains(s, "\u202E")
+FUNCTION count_zero_width(s): RETURN count_chars(s, ["\u200B", "\u200C", "\u200D"])
+
+ --------------------------------------------------------------------------------------------
+ 
+ Date & Time
+ 
+ FUNCTION AnalyzeDateHeader(date_string: string, current_time: timestamp):
+    // Initialize risk analysis
+    risk_score = 0
+    risk_factors = []
+    threats_detected = []
+    
+    // Parse date header (RFC 5322 format)
+    parsed_date = parse_rfc5322_date(date_string)
+    
+    IF parsed_date IS INVALID THEN // broke format ,forged header,injection attempt
+        risk_score += 5
+        risk_factors.append("MALFORMED_DATE")
+        threats_detected.append("FORGED_HEADER")
+        RETURN {risk_score: risk_score, category: "CRITICAL", threats_detected: threats_detected}
+    
+    // Extract components
+    date_time = parsed_date.timestamp
+    timezone_offset = parsed_date.timezone  // e.g., -0530 (IST)
+    day_of_week = parsed_date.day_name     // Mon, Tue, etc.
+    
+    time_diff_hours = abs((current_time - date_time) / 3600)
+    
+    // 1. TIME ANOMALIES - FORGERY DETECTION
+    IF date_time > current_time THEN
+        future_hours = (date_time - current_time) / 3600
+        risk_score += 4
+        risk_factors.append("FUTURE_DATE_" + future_hours)
+        threats_detected.append("TIME_TRAVEL_FRAUD")
+    
+    IF time_diff_hours > 48 THEN  // >2 days old
+        risk_score += 2
+        risk_factors.append("OLD_EMAIL_" + time_diff_hours)
+        threats_detected.append("BACKDATED")
+    
+    // 2. DAY-OF-WEEK MISMATCH (Strong forgery indicator)
+    expected_day = calculate_day_of_week(parsed_date.date)
+    IF day_of_week != expected_day THEN
+        risk_score += 4
+        risk_factors.append("DAY_MISMATCH")
+        threats_detected.append("FORGED_DATE")
+    
+    // 3. TIMEZONE ANOMALIES
+    IF timezone_offset == "+0000" AND is_india_ip() THEN  // UTC from India
+        risk_score += 2
+        risk_factors.append("UNEXPECTED_UTC")
+    
+    IF abs(timezone_offset) > 1200 THEN  // Impossible timezone
+        risk_score += 3
+        risk_factors.append("INVALID_TZ")
+        threats_detected.append("MALFORMED_TZ")
+    
+    // 4. PRECISION ATTACKS
+    microsecond_precision = has_microseconds(date_time)
+    IF microsecond_precision THENhttps://chatgpt.com/c/6986ff45-151c-8320-9774-bda0452b2d59
+        risk_score += 2
+        risk_factors.append("MICROSECOND_PRECISION")
+        threats_detected.append("AUTOMATED_BOT")
+    
+    // 5. DATE FORMAT EXPLOITS
+    IF length(date_string) > 100 THEN
+        risk_score += 3
+        risk_factors.append("EXCESSIVE_DATE_LENGTH")
+        threats_detected.append("DOS_VECTOR")
+    
+    IF contains_control_chars(date_string) THEN
+        risk_score += 4
+        risk_factors.append("CONTROL_CHARS_DATE")
+        threats_detected.append("INJECTION_ATTEMPT")
+    
+    // 6. LEAP YEAR/EDGE DATE ERRORS
+    IF is_invalid_date(parsed_date.date) THEN  // Feb 30, etc.
+        risk_score += 3
+        risk_factors.append("INVALID_DATE")
+        threats_detected.append("BROKEN_GENERATOR")
+    
+    // 7. HOUR ANOMALIES (Suspicious sending times)
+    hour = extract_hour(date_time)
+    IF hour >= 0 AND hour < 6 THEN  // 12AM-6AM
+        risk_score += 1
+        risk_factors.append("ODD_HOUR_" + hour)
+    
+    IF hour == 25 OR hour > 24 THEN  // Impossible hour
+        risk_score += 3
+        risk_factors.append("INVALID_HOUR")
+    
+    // 8. WEEKEND BUSINESS HOURS
+    IF is_weekend(parsed_date.date) AND hour >= 9 AND hour <= 17 THEN
+        risk_score += 1
+        risk_factors.append("BUSINESS_WEEKEND")
+        threats_detected.append("IMPERSONATION")
+    
+    // 9. TIME JUMP PATTERNS (Botnets)
+    IF time_diff_hours < 1 AND time_diff_hours > 0.001 THEN  // Milliseconds
+        risk_score += 2
+        risk_factors.append("FRACTIONAL_SECOND")
+        threats_detected.append("HIGH_SPEED_CAMPAIGN")
+    
+    // 10. NULL BYTE & ENCODING
+    IF contains_null_bytes(date_string) THEN
+        risk_score += 5
+        risk_factors.append("NULL_BYTE_DATE")
+        threats_detected.append("PARSER_EXPLOIT")
+    
+    // 11. MULTIPLE DATE HEADERS (Conflict detection)
+    all_dates = parse_all_date_headers(email_headers)
+    IF length(all_dates) > 1 THEN
+        date_variance = max(all_dates) - min(all_dates)
+        IF date_variance > 3600 THEN  // >1 hour difference
+            risk_score += 3
+            risk_factors.append("DATE_CONFLICT_" + date_variance)
+            threats_detected.append("HEADER_MANIPULATION")
+    
+    // 12. Y2K38 & EPOCH EXPLOITS
+    IF date_time > 2147483647 THEN  // Unix epoch overflow
+        risk_score += 4
+        risk_factors.append("EPOCH_OVERFLOW")
+        threats_detected.append("TIME_BOMB")
+    
+    // RISK CLASSIFICATION
+    IF risk_score >= 10 THEN
+        category = "CRITICAL"
+        action = "REJECT"
+    ELSE IF risk_score >= 6 THEN
+        category = "HIGH"
+        action = "QUARANTINE"
+    ELSE IF risk_score >= 3 THEN
+        category = "MEDIUM"
+        action = "DEEP_SCAN"
+    ELSE
+        category = "LOW"
+        action = "DELIVER"
+    
+    RETURN {
+        risk_score: risk_score,
+        category: category,
+        action: action,
+        parsed_date: parsed_date,
+        time_diff_hours: time_diff_hours,
+        threats_detected: threats_detected,
+        risk_factors: risk_factors,
+        anomalies: {
+            future_date: date_time > current_time,
+            day_mismatch: day_of_week != expected_day,
+            timezone_suspicious: abs(timezone_offset) > 1200,
+            multiple_dates: length(all_dates) > 1
+        }
+    }
+
+FUNCTION parse_rfc5322_date(date_str: string):
+    // Parse: "Tue, 10 Feb 2026 12:49:00 +0530 (IST)"
+    // Returns: {timestamp, timezone, day_name, date}
+    // Implementation handles all RFC 5322 formats
+    PASS
+
+FUNCTION is_india_ip(): boolean
+    // Check Received headers for Indian IP geolocation
+    PASS
+
+FUNCTION calculate_day_of_week(date): string
+    // Returns "Tue" for given date
+    PASS
+
+FUNCTION has_microseconds(timestamp): boolean
+    // Check if timestamp has microsecond precision
+    PASS
+
+ 
+ 
+From: Harsh <harsh@demoopwr.in>
+Return-Path: harsh@demoopwr.in
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
